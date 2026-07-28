@@ -220,6 +220,7 @@
     <div class="settings" id="settingsPanel">
       <div class="field"><label>Hours / work day</label><input type="number" id="capacityInput" min="1" max="16" step="0.5"></div>
       <div class="field"><label>Work days</label><div class="daychips" id="dayChips"></div></div>
+      <div class="field"><label>Deadline buffer (workdays)</label><input type="number" id="bufferInput" min="0" max="10" step="1"></div>
       <button class="save" id="saveSettings">Save</button>
     </div>
 
@@ -327,7 +328,7 @@
   const PROJECT_COLORS = ['#B8863B','#2F6F62','#A6503B','#5B7DA6','#8B6BA6','#6E8F4A','#C08552'];
 
   let projects = [];
-  let settings = { dailyCapacity: 5, workDays: [1,2,3,4,5] };
+  let settings = { dailyCapacity: 5, workDays: [1,2,3,4,5], bufferDays: 3 };
   let dailyData = { streak:{count:0,lastCompletedDate:null}, focusText:'', focusDate:null };
   let reviewsData = { daily:{}, weekly:{} };
   let eventsData = []; // [{id, text, date}] — standalone calendar markers not tied to a project task
@@ -347,7 +348,7 @@
 
   const els = {};
   ['dateEyebrow','gearBtn','clientIdInput','connectDriveBtn','exportBtn','importFileBtn','importFileInput','notifBtn','folderStatus',
-   'settingsPanel','capacityInput','dayChips','saveSettings','appBody','streakDisplay',
+   'settingsPanel','capacityInput','bufferInput','dayChips','saveSettings','appBody','streakDisplay',
    'todayBanner','timerPanel','timerTaskLabel','timerClock','timerStop',
    'dashStrip','importBtn','importForm','importText','importSubmit','newProjectBtn','projectForm',
    'pfName','pfClient','pfDate','pfSubmit','projectList','queueLabel','viewToggle','queueGrid','allQueueView',
@@ -365,7 +366,7 @@
   function newId(){ return Date.now().toString(36)+Math.random().toString(36).slice(2,7); }
 
   function buildDemoProjects(){
-    const mk = (text, estHours, dependsOn, pinnedDate) => ({ id:newId(), text, estHours, done:false, actualHours:0, pinnedDate:pinnedDate||null, dependsOn: dependsOn||[] });
+    const mk = (text, estHours, dependsOn, pinnedDate) => ({ id:newId(), text, estHours, done:false, actualHours:0, pinnedDate:pinnedDate||null, dependsOn: dependsOn||[], blockHours:2.5, blocksDone:[], deadlineOverride:null });
     const addDays = n => { const d=new Date(); d.setDate(d.getDate()+n); return isoOf(d); };
     return [
       {
@@ -467,11 +468,12 @@
   function applyLoadedState(data){
     projects = (data.projects||[]).map(p=>({ ...p, tasks: p.tasks||[] }));
     projects.forEach(p=> reorderTasks(p, false));
-    settings = { dailyCapacity:5, workDays:[1,2,3,4,5], ...(data.settings||{}) };
+    settings = { dailyCapacity:5, workDays:[1,2,3,4,5], bufferDays:3, ...(data.settings||{}) };
     dailyData = { streak:{count:0,lastCompletedDate:null}, focusText:'', focusDate:null, ...(data.dailyData||{}) };
     reviewsData = { daily:{}, weekly:{}, ...(data.reviewsData||{}) };
     eventsData = Array.isArray(data.eventsData) ? data.eventsData : [];
     els.capacityInput.value = settings.dailyCapacity;
+    els.bufferInput.value = settings.bufferDays!=null ? settings.bufferDays : 3;
     buildDayChips();
     const todayReview = reviewsData.daily[todayISO()];
     els.drDone.value = todayReview ? (todayReview.done||'') : '';
@@ -676,6 +678,8 @@
   els.gearBtn.onclick = ()=> els.settingsPanel.classList.toggle('open');
   els.saveSettings.onclick = async ()=>{
     settings.dailyCapacity = parseFloat(els.capacityInput.value) || 5;
+    settings.bufferDays = parseInt(els.bufferInput.value, 10);
+    if(isNaN(settings.bufferDays) || settings.bufferDays<0) settings.bufferDays = 3;
     await saveState();
     els.settingsPanel.classList.remove('open');
     renderAll();
@@ -725,7 +729,10 @@
           estHours: (typeof t==='object' && t.estHours) ? t.estHours : 1,
           done:false, actualHours:0,
           pinnedDate: (typeof t==='object' && t.date) ? t.date : null,
-          dependsOn: (typeof t==='object' && Array.isArray(t.dependsOn)) ? t.dependsOn : []
+          dependsOn: (typeof t==='object' && Array.isArray(t.dependsOn)) ? t.dependsOn : [],
+          blockHours: (typeof t==='object' && t.blockHours) ? t.blockHours : 2.5,
+          blocksDone: [],
+          deadlineOverride: null
         }))
       };
       reorderTasks(proj, false);
@@ -775,7 +782,7 @@
     renderAll();
   }
 
-  // ---------- capacity + global queue ----------
+  // ---------- capacity + deadline-driven queue ----------
   function isWorkDay(date){ return settings.workDays.includes(date.getDay()); }
   function mondayOf(date){ const d=new Date(date); const day=d.getDay(); d.setDate(d.getDate()+(day===0?-6:1-day)); d.setHours(0,0,0,0); return d; }
 
@@ -793,16 +800,102 @@
     return cap;
   }
 
+  function stepBackWorkdays(date, workdays){
+    const d = new Date(date);
+    let remaining = Math.ceil(workdays);
+    let guard = 0;
+    while(remaining>0 && guard<3650){
+      d.setDate(d.getDate()-1);
+      if(isWorkDay(d)) remaining--;
+      guard++;
+    }
+    return d;
+  }
+
+  function effectiveDeadlineFor(p){
+    if(!p.targetDate) return null;
+    const raw = new Date(p.targetDate+'T00:00:00');
+    return stepBackWorkdays(raw, settings.bufferDays||0);
+  }
+
+  // block size + progress helpers
+  function blockSizeOf(t){ return t.blockHours || 2.5; }
+  function remainingHoursForTask(t){
+    const done = (t.blocksDone||[]).length * blockSizeOf(t);
+    return Math.max(0, (t.estHours||1) - done);
+  }
+  function taskBlocks(t){
+    const size = blockSizeOf(t);
+    const total = Math.max(1, Math.ceil((t.estHours||1) / size));
+    const doneSet = new Set(t.blocksDone||[]);
+    const blocks = [];
+    let remaining = t.estHours||1;
+    for(let i=0;i<total;i++){
+      const hours = Math.min(size, remaining);
+      blocks.push({ index:i, hours, done: doneSet.has(i) });
+      remaining -= hours;
+    }
+    return blocks;
+  }
+  async function toggleBlock(p, t, index){
+    t.blocksDone = t.blocksDone || [];
+    const set = new Set(t.blocksDone);
+    if(set.has(index)) set.delete(index); else set.add(index);
+    t.blocksDone = Array.from(set);
+    const total = taskBlocks(t).length;
+    const justCompleted = !t.done && t.blocksDone.length >= total;
+    t.done = t.blocksDone.length >= total;
+    if(justCompleted){ reorderTasks(p, false); await registerCompletion(); }
+    await saveState();
+    renderAll();
+  }
+
+  // Computes a "must complete by" date for every incomplete, unpinned task in a
+  // project, working backward from the buffered deadline: the last task in the
+  // dependency chain must finish by the deadline; earlier tasks must finish
+  // earlier, in proportion to how many hours of work still follow them.
+  function computeTaskDeadlines(p){
+    const deadline = effectiveDeadlineFor(p);
+    const map = new Map();
+    if(!deadline) return map;
+    const chain = p.tasks.filter(t=>!t.done && !t.pinnedDate);
+    let hoursAfter = 0;
+    for(let i=chain.length-1;i>=0;i--){
+      const t = chain[i];
+      if(t.deadlineOverride){
+        map.set(t.id, new Date(t.deadlineOverride+'T00:00:00'));
+      } else {
+        const workdaysAfter = hoursAfter / settings.dailyCapacity;
+        map.set(t.id, stepBackWorkdays(deadline, workdaysAfter));
+      }
+      hoursAfter += remainingHoursForTask(t);
+    }
+    return map;
+  }
+
   function buildGlobalQueue(){
-    const sorted = [...projects].sort((a,b)=>{
-      const da = a.targetDate ? new Date(a.targetDate) : new Date(8640000000000000);
-      const db = b.targetDate ? new Date(b.targetDate) : new Date(8640000000000000);
+    const active = projects.filter(p=> p.tasks.some(t=>!t.done));
+    const entries = [];
+    active.forEach(p=>{
+      const deadlines = computeTaskDeadlines(p);
+      p.tasks.filter(t=>!t.done && !t.pinnedDate).forEach(t=>{
+        entries.push({ project:p, task:t, completeBy: deadlines.get(t.id) || null });
+      });
+    });
+    // sort by computed complete-by date, ascending; no-deadline tasks sort last
+    entries.sort((a,b)=>{
+      const da = a.completeBy ? a.completeBy.getTime() : Infinity;
+      const db = b.completeBy ? b.completeBy.getTime() : Infinity;
       return da-db;
     });
     const flat = [];
-    sorted.forEach(p=>{
-      p.tasks.filter(t=>!t.done).forEach(t=>{
-        flat.push({ projectId:p.id, projectName:p.name, color:p.color, taskId:t.id, text:t.text, hours:t.estHours||1, deadline:p.targetDate, pinnedDate:t.pinnedDate||null });
+    entries.forEach(({project:p, task:t, completeBy})=>{
+      taskBlocks(t).filter(b=>!b.done).forEach(b=>{
+        flat.push({
+          projectId:p.id, projectName:p.name, color:p.color, taskId:t.id,
+          text:t.text, hours:b.hours, blockIndex:b.index, totalBlocks:taskBlocks(t).length,
+          deadline:p.targetDate, completeBy, pinnedDate:t.pinnedDate||null
+        });
       });
     });
     return flat;
@@ -810,15 +903,15 @@
 
   function computeAtRisk(flatQueue){
     const atRisk = new Set();
-    const lastIndex = new Map();
-    flatQueue.forEach((item,i)=> lastIndex.set(item.projectId, i));
-    let running = 0;
-    const cumAt = flatQueue.map(item=> running += item.hours);
+    const today = new Date(); today.setHours(0,0,0,0);
     projects.forEach(p=>{
       if(!p.targetDate) return;
-      const idx = lastIndex.get(p.id);
-      if(idx===undefined) return;
-      if(cumAt[idx] > capacityUntil(p.targetDate)) atRisk.add(p.id);
+      const deadlines = computeTaskDeadlines(p);
+      const incomplete = p.tasks.filter(t=>!t.done && !t.pinnedDate);
+      if(incomplete.length===0) return;
+      const lastTask = incomplete[incomplete.length-1];
+      const completeBy = deadlines.get(lastTask.id);
+      if(completeBy && completeBy < today) atRisk.add(p.id);
     });
     return atRisk;
   }
@@ -988,7 +1081,7 @@
       const submitTask = async ()=>{
         const text = addText.value.trim();
         if(!text) return;
-        p.tasks.push({ id:newId(), text, estHours: parseFloat(addHours.value)||1, done:false, actualHours:0, pinnedDate:null, dependsOn:[] });
+        p.tasks.push({ id:newId(), text, estHours: parseFloat(addHours.value)||1, done:false, actualHours:0, pinnedDate:null, dependsOn:[], blockHours:2.5, blocksDone:[], deadlineOverride:null });
         reorderTasks(p, false);
         await saveState();
         renderAll();
@@ -1054,8 +1147,26 @@
 
     const hrsInput = document.createElement('input');
     hrsInput.type = 'number'; hrsInput.className = 'task-row-hours-input'; hrsInput.value = t.estHours||1; hrsInput.step='0.5'; hrsInput.min='0.5';
+    hrsInput.title = 'Estimated hours';
     hrsInput.onchange = async ()=>{ t.estHours = parseFloat(hrsInput.value)||1; await saveState(); renderAll(); };
     main.appendChild(hrsInput);
+
+    const blockInput = document.createElement('input');
+    blockInput.type = 'number'; blockInput.className = 'task-row-hours-input'; blockInput.value = blockSizeOf(t); blockInput.step='0.5'; blockInput.min='0.5'; blockInput.max='8';
+    blockInput.title = 'Block size — how many hours per session';
+    blockInput.onchange = async ()=>{ t.blockHours = parseFloat(blockInput.value)||2.5; await saveState(); renderAll(); };
+    main.appendChild(blockInput);
+
+    if(!isDone){
+      const blocks = taskBlocks(t);
+      const doneCount = blocks.filter(b=>b.done).length;
+      if(blocks.length>1){
+        const sessions = document.createElement('div');
+        sessions.className = 'task-actual';
+        sessions.textContent = `${doneCount}/${blocks.length} sessions`;
+        main.appendChild(sessions);
+      }
+    }
 
     const dateInput = document.createElement('input');
     dateInput.type = 'date'; dateInput.className = 'task-row-date'; dateInput.value = t.pinnedDate || '';
@@ -1086,14 +1197,30 @@
     row.appendChild(main);
 
     if(!isDone){
+      const details = document.createElement('details');
+      details.className = 'deps-toggle-wrap';
+      const summary = document.createElement('summary');
+      summary.className = 'deps-toggle';
+      const depCount = (t.dependsOn||[]).length;
+      summary.textContent = (depCount || t.deadlineOverride) ? `task settings (${depCount} deps${t.deadlineOverride?', date set':''})` : 'task settings';
+      details.appendChild(summary);
+
+      const overrideRow = document.createElement('div');
+      overrideRow.className = 'deps-list';
+      overrideRow.style.marginBottom = '8px';
+      const overrideLabel = document.createElement('label');
+      overrideLabel.style.display = 'flex'; overrideLabel.style.alignItems = 'center'; overrideLabel.style.gap = '8px';
+      overrideLabel.textContent = 'Override complete-by date:';
+      const overrideInput = document.createElement('input');
+      overrideInput.type = 'date'; overrideInput.value = t.deadlineOverride || '';
+      overrideInput.style.marginLeft = '6px';
+      overrideInput.onchange = async ()=>{ t.deadlineOverride = overrideInput.value || null; await saveState(); renderAll(); };
+      overrideLabel.appendChild(overrideInput);
+      overrideRow.appendChild(overrideLabel);
+      details.appendChild(overrideRow);
+
       const otherTasks = p.tasks.filter(x=>x.id!==t.id);
       if(otherTasks.length>0){
-        const details = document.createElement('details');
-        details.className = 'deps-toggle-wrap';
-        const summary = document.createElement('summary');
-        summary.className = 'deps-toggle';
-        summary.textContent = t.dependsOn && t.dependsOn.length ? `depends on (${t.dependsOn.length})` : 'set dependencies';
-        details.appendChild(summary);
         const list = document.createElement('div');
         list.className = 'deps-list';
         otherTasks.forEach(other=>{
@@ -1114,8 +1241,9 @@
           list.appendChild(label);
         });
         details.appendChild(list);
-        row.appendChild(details);
       }
+      row.appendChild(details);
+
       if(t.dependsOn && t.dependsOn.length){
         const tags = document.createElement('div');
         tags.className = 'deps-tags';
@@ -1136,7 +1264,7 @@
   }
 
   function renderAllQueue(flatQueue){
-    els.queueLabel.textContent = `Task queue — ${flatQueue.length} open task${flatQueue.length===1?'':'s'}`;
+    els.queueLabel.textContent = `Task queue — ${flatQueue.length} open session${flatQueue.length===1?'':'s'}`;
     els.allQueueView.innerHTML = '';
     if(flatQueue.length===0){
       const e = document.createElement('div'); e.className='empty-state'; e.textContent = 'Nothing queued yet.';
@@ -1149,21 +1277,19 @@
     flatQueue.forEach((item, i)=>{
       const row = document.createElement('div');
       row.className = 'queue-row';
+      const sessionLabel = item.totalBlocks>1 ? ` — session ${item.blockIndex+1}/${item.totalBlocks}` : '';
+      const byLabel = item.completeBy ? `due by ${item.completeBy.toLocaleDateString(undefined,{month:'short',day:'numeric'})}` : '';
       row.innerHTML = `
         <div class="queue-rank">${i+1}</div>
         <div class="queue-check"></div>
         <div class="queue-dot" style="background:${item.color}"></div>
-        <div class="queue-text">${escapeHtml(item.text)}<div class="queue-project">${escapeHtml(item.projectName)}${item.pinnedDate?' · 📌 '+fmtDate(item.pinnedDate):''}</div></div>
+        <div class="queue-text">${escapeHtml(item.text)}${sessionLabel}<div class="queue-project">${escapeHtml(item.projectName)}${byLabel?' · '+byLabel:''}</div></div>
         <div class="queue-hours">${item.hours.toFixed(1)}h</div>`;
       row.querySelector('.queue-check').onclick = async ()=>{
         const p = projects.find(x=>x.id===item.projectId);
         const t = p && p.tasks.find(x=>x.id===item.taskId);
         if(!t) return;
-        t.done = true;
-        reorderTasks(p, false);
-        await saveState();
-        await registerCompletion();
-        renderAll();
+        await toggleBlock(p, t, item.blockIndex);
       };
       els.allQueueView.appendChild(row);
       cumulative += item.hours;
