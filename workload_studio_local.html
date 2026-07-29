@@ -817,8 +817,11 @@
     return cap;
   }
   function weeklyCapacity(){
-    let d=new Date(); d.setHours(0,0,0,0); let cap=0;
-    for(let i=0;i<7;i++){ if(isWorkDay(d)) cap+=settings.dailyCapacity; d.setDate(d.getDate()+1); }
+    const monday = mondayOf(new Date());
+    const sunday = new Date(monday); sunday.setDate(sunday.getDate()+6);
+    let d = new Date(); d.setHours(0,0,0,0);
+    let cap = 0;
+    while(d<=sunday){ if(isWorkDay(d)) cap+=settings.dailyCapacity; d.setDate(d.getDate()+1); }
     return cap;
   }
 
@@ -1126,7 +1129,7 @@
 
       const addRow = document.createElement('div');
       addRow.className = 'task-add-row';
-      addRow.innerHTML = `<input type="text" placeholder="break down a task..." maxlength="90"><input type="number" placeholder="hrs" min="0.5" step="0.5" value="1"><button>Add</button>`;
+      addRow.innerHTML = `<input type="text" placeholder="add new task..." maxlength="90"><input type="number" placeholder="hrs" min="0.5" step="0.5" value="1"><button>Add</button>`;
       const addText = addRow.querySelector('input[type=text]');
       const addHours = addRow.querySelector('input[type=number]');
       const submitTask = async ()=>{
